@@ -68,22 +68,7 @@ def jalali_today():
     return g2j(t.year, t.month, t.day)
 
 # ---------- دیتابیس ----------
-def db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    c = sqlite3.connect(DB_PATH)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA foreign_keys=ON")
-    return c
-
-def hash_pw(pw, salt=None):
-    salt = salt or secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 120000).hex()
-    return salt, h
-
-def init_db():
-    c = db()
-    c.executescript("""
+SCHEMA = """
     CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, username TEXT UNIQUE, salt TEXT, pw TEXT);
     CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, created TEXT);
     CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL);
@@ -98,7 +83,52 @@ def init_db():
     CREATE TABLE IF NOT EXISTS reservations(id INTEGER PRIMARY KEY AUTOINCREMENT,
         student_id INTEGER, book_id INTEGER, date TEXT);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-    """)
+    """
+
+def db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA foreign_keys=ON")
+    # اگر فایل دیتابیس وسط کار حذف شده باشد، اتصال جدید یک فایل خالی می‌سازد؛
+    # جدول‌ها و مقادیر پیش‌فرض را همین‌جا بازسازی کن تا برنامه به‌جای
+    # «no such table» و قطع اتصال، دوباره بالا بیاید (داده‌ها البته از بین
+    # رفته‌اند — از پشتیبان برگردانید).
+    c.executescript(SCHEMA)
+    try:
+        if not c.execute("SELECT 1 FROM settings LIMIT 1").fetchone():
+            if not c.execute("SELECT 1 FROM admins").fetchone():
+                s_, h_ = hash_pw("admin123")
+                c.execute("INSERT OR IGNORE INTO admins(username,salt,pw) VALUES('admin',?,?)", (s_, h_))
+            if not c.execute("SELECT 1 FROM categories").fetchone():
+                c.executemany("INSERT OR IGNORE INTO categories(name) VALUES(?)", [(x,) for x in DEFAULT_CATEGORIES])
+            defaults = {"auto_cleanup": "1", "cleanup_month": "4", "cleanup_day": "1",
+                        "promote_others": "1", "last_cleanup_jyear": "0", "school_name": "کتابخانه مدرسه"}
+            for k, v in defaults.items():
+                c.execute("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)", (k, v))
+            c.commit()
+    except sqlite3.Error:
+        pass
+    return c
+
+def parse_due(v, default=None):
+    """تاریخ سررسید را اعتبارسنجی کن؛ رشته خراب (مثل 'not-a-date') رد می‌شود."""
+    if v is None or v == "":
+        return default
+    try:
+        return date.fromisoformat(str(v)).isoformat()
+    except ValueError:
+        return None
+
+def hash_pw(pw, salt=None):
+    salt = salt or secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 120000).hex()
+    return salt, h
+
+def init_db():
+    c = db()
+    c.executescript(SCHEMA)
     if not c.execute("SELECT 1 FROM admins").fetchone():
         s, h = hash_pw("admin123")
         c.execute("INSERT INTO admins(username,salt,pw) VALUES('admin',?,?)", (s, h))
@@ -197,16 +227,27 @@ class H(BaseHTTPRequestHandler):
     # ----- GET -----
     def do_GET(self):
         u = urlparse(self.path); p, q = u.path, parse_qs(u.query)
-        c = db()
+        c = None
         try:
+            c = db()
             if p == "/" or p == "/index.html":
-                # پایان سال فقط موقع ورود به صفحه اصلی (و موقع روشن شدن سرور) چک می‌شود،
-                # نه با هر درخواست API — تا یک درخواست اتفاقی باعث حذف داده نشود.
-                run_end_of_year(c)
+                # پایان سال فقط وقتی مدیر وارد شده صفحه اصلی را باز می‌کند چک می‌شود
+                # (و موقع روشن شدن سرور در main) — یک بازدید ناشناس هرگز نباید
+                # دانش‌آموز حذف کند یا پایه ارتقا بدهد.
+                if self.authed():
+                    run_end_of_year(c)
                 return self.serve_file(os.path.join(STATIC, "index.html"), "text/html; charset=utf-8")
             if p.startswith("/static/"):
-                f = os.path.join(STATIC, os.path.basename(p))
-                ct = "text/css" if f.endswith(".css") else "application/javascript" if f.endswith(".js") else "application/octet-stream"
+                # زیرپوشه هم مجاز است (مثل /static/fonts/...) ولی خروج از پوشه
+                # static با .. مسدود می‌ماند.
+                f = os.path.normpath(os.path.join(STATIC, p[len("/static/"):]))
+                if os.path.commonpath([os.path.abspath(STATIC), f]) != os.path.abspath(STATIC) or not os.path.isfile(f):
+                    return self.send_json({"error": "not found"}, 404)
+                ct = ("text/css" if f.endswith(".css") else
+                      "application/javascript" if f.endswith(".js") else
+                      "font/woff" if f.endswith(".woff") else
+                      "font/woff2" if f.endswith(".woff2") else
+                      "application/octet-stream")
                 return self.serve_file(f, ct)
             if p == "/api/me":
                 return self.send_json({"authed": self.authed(), "school": get_settings(c)["school_name"]})
@@ -234,7 +275,10 @@ class H(BaseHTTPRequestHandler):
                     d = dict(l)
                     d["student_name"] = d["student_name"] or ""
                     d["book_title"] = d["book_title"] or ""
-                    d["overdue_days"] = (date.today() - date.fromisoformat(d["due"])).days if d["due"] else 0
+                    try:
+                        d["overdue_days"] = (date.today() - date.fromisoformat(d["due"])).days if d["due"] else 0
+                    except ValueError:
+                        d["overdue_days"] = 0  # سررسید خراب (از داده قدیمی) لیست را خراب نکند
                     rows.append(d)
                 res = [dict(r, student_name=(c.execute("SELECT name FROM students WHERE id=?", (r["student_id"],)).fetchone() or {"name": "—"})["name"],
                             book_title=(c.execute("SELECT title FROM books WHERE id=?", (r["book_id"],)).fetchone() or {"title": "—"})["title"])
@@ -259,8 +303,14 @@ class H(BaseHTTPRequestHandler):
                 d["active_loan"] = dict(al) if al else None
                 return self.send_json({"book": d})
             return self.send_json({"error": "not found"}, 404)
+        except Exception:
+            # هیچ خطایی نباید اتصال را بی‌پاسخ قطع کند؛ خطای ۵۰۰ با پیام فارسی برگردد
+            try: return self.send_json({"error": "خطای داخلی سرور؛ دوباره تلاش کنید."}, 500)
+            except Exception: return None
         finally:
-            c.close()
+            if c is not None:
+                try: c.close()
+                except Exception: pass
 
     def stats(self, c):
         total_books = c.execute("SELECT COALESCE(SUM(copies),0) n FROM books").fetchone()["n"]
@@ -283,7 +333,7 @@ class H(BaseHTTPRequestHandler):
     def list_students(self, c, q):
         query = (q.get("q", [""])[0] or "").strip()
         grade = q.get("grade", [""])[0]
-        page = max(1, to_int(q.get("page", ["1"])[0], 1) or 1); per = min(200, to_int(q.get("per", ["50"])[0], 50) or 50)
+        page = max(1, to_int(q.get("page", ["1"])[0], 1) or 1); per = max(1, min(200, to_int(q.get("per", ["50"])[0], 50) or 50))
         where, args = [], []
         if query: where.append("(name LIKE ? OR code LIKE ? OR phone LIKE ?)"); args += [f"%{query}%"] * 3
         if grade and to_int(grade) is not None: where.append("grade=?"); args.append(to_int(grade))
@@ -299,7 +349,7 @@ class H(BaseHTTPRequestHandler):
     def list_books(self, c, q, public=False):
         query = (q.get("q", [""])[0] or "").strip()
         cat = q.get("category", [""])[0]; status = q.get("status", [""])[0]
-        page = max(1, to_int(q.get("page", ["1"])[0], 1) or 1); per = min(200, to_int(q.get("per", ["50"])[0], 50) or 50)
+        page = max(1, to_int(q.get("page", ["1"])[0], 1) or 1); per = max(1, min(200, to_int(q.get("per", ["50"])[0], 50) or 50))
         where, args = [], []
         if query: where.append("(b.title LIKE ? OR b.author LIKE ? OR b.num LIKE ?)"); args += [f"%{query}%"] * 3
         if cat and to_int(cat) is not None: where.append("b.category_id=?"); args.append(to_int(cat))
@@ -401,7 +451,8 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/loans":
                 sid, bid = to_int(data.get("student_id")), to_int(data.get("book_id"))
                 if not sid or not bid: return self.send_json({"error": "دانش‌آموز یا کتاب انتخاب نشده است."}, 400)
-                due = data.get("due") or (date.today() + timedelta(days=14)).isoformat()
+                due = parse_due(data.get("due"), (date.today() + timedelta(days=14)).isoformat())
+                if due is None: return self.send_json({"error": "تاریخ سررسید معتبر نیست."}, 400)
                 s = c.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
                 b = c.execute("SELECT * FROM books WHERE id=?", (bid,)).fetchone()
                 if not s or not b: return self.send_json({"error": "دانش‌آموز یا کتاب پیدا نشد."}, 400)
@@ -455,7 +506,11 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"error": "رمز فعلی اشتباه است."}, 403)
                 if len(data.get("new", "")) < 6: return self.send_json({"error": "رمز جدید حداقل ۶ حرف باشد."}, 400)
                 s2, h2 = hash_pw(data["new"])
-                c.execute("UPDATE admins SET salt=?, pw=? WHERE id=?", (s2, h2, row["id"])); c.commit()
+                c.execute("UPDATE admins SET salt=?, pw=? WHERE id=?", (s2, h2, row["id"]))
+                # نشست‌های بقیه دستگاه‌ها باطل می‌شوند (اگر رمز لو رفته باشد)؛
+                # نشست همین مرورگر می‌ماند تا مدیر مجبور به ورود دوباره نشود.
+                c.execute("DELETE FROM sessions WHERE token<>?", (self.current_token(),))
+                c.commit()
                 return self.send_json({"ok": True})
             return self.send_json({"error": "not found"}, 404)
         except sqlite3.IntegrityError:
@@ -463,11 +518,16 @@ class H(BaseHTTPRequestHandler):
             try: c.rollback()
             except Exception: pass
             return self.send_json({"error": "اطلاعات تکراری یا نامعتبر است."}, 400)
+        except Exception:
+            try: c.rollback()
+            except Exception: pass
+            return self.send_json({"error": "خطای داخلی سرور؛ دوباره تلاش کنید."}, 500)
         finally:
             _WRITE_LOCK.release()
             c.close()
 
     def import_books(self, c, text):
+        text = (text or "").lstrip("﻿")  # BOM فایل‌های اکسل
         if not text.strip(): return self.send_json({"error": "فایل CSV خالی است."}, 400)
         cats = {r["name"]: r["id"] for r in c.execute("SELECT * FROM categories")}
         added, skipped = 0, 0
@@ -488,6 +548,7 @@ class H(BaseHTTPRequestHandler):
         return self.send_json({"ok": True, "added": added, "skipped": skipped})
 
     def import_students(self, c, text):
+        text = (text or "").lstrip("﻿")  # BOM فایل‌های اکسل
         if not text.strip(): return self.send_json({"error": "فایل CSV خالی است."}, 400)
         added, skipped = 0, 0
         for row in csv.DictReader(io.StringIO(text)):
@@ -510,9 +571,15 @@ class H(BaseHTTPRequestHandler):
         try:
             path = urlparse(self.path).path
             parts = path.split("/")
-            if len(parts) == 4 and parts[1] == "api" and parts[2] in ("students", "books"):
+            if len(parts) == 4 and parts[1] == "api" and parts[2] in ("students", "books", "categories"):
                 rid = to_int(parts[3])
                 if not rid: return self.send_json({"error": "یافت نشد."}, 404)
+                if parts[2] == "categories":
+                    name = (data.get("name") or "").strip()
+                    if len(name) < 2: return self.send_json({"error": "نام دسته لازم است."}, 400)
+                    cur = c.execute("UPDATE categories SET name=? WHERE id=?", (name, rid))
+                    if cur.rowcount == 0: return self.send_json({"error": "دسته پیدا نشد."}, 404)
+                    c.commit(); return self.send_json({"ok": True})
                 if parts[2] == "students":
                     name = (data.get("name") or "").strip(); grade = to_int(data.get("grade"), 0) or 0
                     if len(name) < 3 or grade not in GRADE_NAMES:
@@ -525,7 +592,8 @@ class H(BaseHTTPRequestHandler):
                 if len(title) < 2 or not num: return self.send_json({"error": "عنوان و شماره کتاب لازم است."}, 400)
                 if c.execute("SELECT 1 FROM books WHERE num=? AND id<>?", (num, rid)).fetchone():
                     return self.send_json({"error": "این شماره کتاب برای کتاب دیگری ثبت شده است."}, 400)
-                copies = max(1, to_int(data.get("copies"), 1) or 1)
+                loaned = c.execute("SELECT COUNT(*) n FROM loans WHERE book_id=? AND returned IS NULL", (rid,)).fetchone()["n"]
+                copies = max(loaned, max(1, to_int(data.get("copies"), 1) or 1))
                 cat_id = to_int(data.get("category_id"))
                 if cat_id is not None and not c.execute("SELECT 1 FROM categories WHERE id=?", (cat_id,)).fetchone():
                     return self.send_json({"error": "دسته‌بندی پیدا نشد."}, 400)
@@ -534,6 +602,12 @@ class H(BaseHTTPRequestHandler):
                 if cur.rowcount == 0: return self.send_json({"error": "کتاب پیدا نشد."}, 404)
                 c.commit(); return self.send_json({"ok": True})
             if path == "/api/settings":
+                if "cleanup_month" in data and not (1 <= (to_int(data["cleanup_month"], -1) or -1) <= 12):
+                    return self.send_json({"error": "ماه اجرا باید بین ۱ تا ۱۲ باشد."}, 400)
+                if "cleanup_day" in data and not (1 <= (to_int(data["cleanup_day"], -1) or -1) <= 31):
+                    return self.send_json({"error": "روز اجرا باید بین ۱ تا ۳۱ باشد."}, 400)
+                if "school_name" in data and not str(data["school_name"]).strip():
+                    return self.send_json({"error": "نام مدرسه نمی‌تواند خالی باشد."}, 400)
                 allowed = {"auto_cleanup", "cleanup_month", "cleanup_day", "promote_others", "school_name"}
                 for k, v in data.items():
                     if k in allowed: set_setting(c, k, v)
@@ -543,6 +617,10 @@ class H(BaseHTTPRequestHandler):
             try: c.rollback()
             except Exception: pass
             return self.send_json({"error": "اطلاعات تکراری یا نامعتبر است."}, 400)
+        except Exception:
+            try: c.rollback()
+            except Exception: pass
+            return self.send_json({"error": "خطای داخلی سرور؛ دوباره تلاش کنید."}, 500)
         finally:
             _WRITE_LOCK.release()
             c.close()
@@ -573,12 +651,28 @@ class H(BaseHTTPRequestHandler):
             try: c.rollback()
             except Exception: pass
             return self.send_json({"error": "اطلاعات تکراری یا نامعتبر است."}, 400)
+        except Exception:
+            try: c.rollback()
+            except Exception: pass
+            return self.send_json({"error": "خطای داخلی سرور؛ دوباره تلاش کنید."}, 500)
         finally:
             _WRITE_LOCK.release()
             c.close()
 
 def main():
-    init_db()
+    # خروجی کنسول را UTF-8 کن تا چاپ فارسی روی کنسول‌های غیر UTF-8 (مثلاً cp1252)
+    # موقع شروع برنامه خطا ندهد؛ start.bat خودش chcp 65001 می‌زند، این نگهبان دوم است.
+    for _s in (sys.stdout, sys.stderr):
+        try: _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception: pass
+    try:
+        init_db()
+    except sqlite3.DatabaseError:
+        # دیتابیس خراب است (فایل library.db آسیب دیده) — به‌جای Traceback، پیام واضح بده
+        # و جلوی بازنویسی/پاک‌شدن فایل را بگیر؛ مدیر باید پشتیبان را برگرداند.
+        print("خطا: فایل دیتابیس (data/library.db) خراب است و باز نمی‌شود.")
+        print("پشتیبان data/library.db را برگردانید و دوباره برنامه را اجرا کنید.")
+        sys.exit(1)
     c = db(); rep = run_end_of_year(c); c.close()
     if rep: print("پایان سال اجرا شد:", rep)
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)  # فقط همان یک سیستم کتابخانه — هیچ اتصال بیرونی/گوشی

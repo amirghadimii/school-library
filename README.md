@@ -36,3 +36,6 @@ Then open http://localhost:8080 — default login: `admin` / `admin123` (change 
 ## Tests / تست‌ها
 
 - Smoke test: 32/32 — Heavy test: 102/102 — 100 scenarios: 100/100 (run twice).
+- v2 (1 Dec 2026): full functional + shadow + chaos harness 97/97, isolated chaos 21/21, EOY-isolation pass — see school-library-test-report-v2.md.
+
+- نسخه بدون نصب پایتون: school-library-v2-noinstall.zip — پایتون ۳٫۱۲ رسمی همراه برنامه است؛ فقط start.bat را اجرا کنید.
